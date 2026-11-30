@@ -147,13 +147,23 @@ export default function Proposals({ onPending }: { onPending?: (ids: string[]) =
   const [announcement, setAnnouncement] = useState("");
   const reported = useRef<string | null>(null);
 
+  // The server's version of the list; sent back, it answers "unchanged" without reading it again.
+  const stamp = useRef("");
   const load = useCallback(async () => {
+    const since = stamp.current ? `?since=${encodeURIComponent(stamp.current)}` : "";
     const { status, data } = await get<{
       proposals: Proposal[];
       missing_action_scopes: string[];
       missing_theme_scopes?: string[];
-    }>("/api/copilot/panel/proposals/");
+      stamp?: string;
+      unchanged?: boolean;
+    }>(`/api/copilot/panel/proposals/${since}`);
+    if (status === 200 && data.unchanged) {
+      setLoaded(true);
+      return;
+    }
     if (status === 200) {
+      stamp.current = data.stamp ?? "";
       setList(data.proposals);
       setLoaded(true);
       setMissing(granted.current ? [] : data.missing_action_scopes);

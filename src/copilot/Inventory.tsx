@@ -59,9 +59,9 @@ export default function Inventory() {
 
   useEffect(() => { void load(); }, [load]);
 
-  // Auto-refresh every 60 seconds while the tab is visible.
+  // Auto-refresh every 2 minutes while the tab is visible.
   useEffect(() => {
-    const id = setInterval(() => { void load(); }, 60_000);
+    const id = setInterval(() => { if (!document.hidden) void load(); }, 120_000);
     return () => clearInterval(id);
   }, [load]);
 
