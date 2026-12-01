@@ -1,16 +1,17 @@
-import { FormEvent, useEffect, useState } from "react";
-import { AlertCircle, Check, Copy, Loader2, Lock, MessageCircle, RefreshCw } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { AlertCircle, Check, Loader2, Lock, MessageCircle, QrCode, RefreshCw } from "lucide-react";
 import { get, post } from "./api";
 import { btn } from "./styles";
 
 const PATH = "/api/copilot/panel/setup/whatsapp-store/";
-const input =
-  "mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm font-normal text-slate-900 shadow-sm focus:border-brand-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-200 disabled:bg-slate-50 disabled:text-slate-500";
+//: While a QR is on screen and not yet scanned, poll for the next one / for login.
+const POLL_MS = 4000;
 
 interface LinkStatus {
   connected?: boolean;
   logged_in?: boolean;
   qr_pending?: boolean;
+  qr_image?: string;
   number?: string;
   error?: "key_refused" | "unreachable" | "reconnect";
 }
@@ -21,41 +22,37 @@ interface State {
   connected: boolean;
   enabled?: boolean;
   number?: string;
-  webhook_url?: string;
-  has_secret?: boolean;
   receiving?: boolean;
   last_message_at?: string | null;
   status?: LinkStatus;
 }
 
 const STATUS_ERRORS: Record<NonNullable<LinkStatus["error"]>, string> = {
-  key_refused: "WhatsAppX no longer accepts the saved API key. Paste a new one below.",
+  key_refused: "WhatsAppX stopped accepting this workspace's key. Reconnect below.",
   unreachable: "Couldn't reach WhatsAppX just now. Try again in a minute.",
-  reconnect: "Reconnect: paste the API key again.",
+  reconnect: "This workspace needs reconnecting.",
 };
 
 function linkLine(s: LinkStatus | undefined): { ok: boolean; text: string } | null {
   if (!s) return null;
   if (s.error) return { ok: false, text: STATUS_ERRORS[s.error] };
-  if (s.connected && s.logged_in) return { ok: true, text: "Your WhatsApp number is linked in WhatsAppX." };
-  if (s.qr_pending) return { ok: false, text: "Scan the QR code in the WhatsAppX app to link your number." };
-  return { ok: false, text: "Your number isn't linked in WhatsAppX yet: open WhatsAppX and scan the QR code." };
+  if (s.connected && s.logged_in) return { ok: true, text: "Your WhatsApp number is linked." };
+  return null;
 }
 
 /**
  * The store's own WhatsApp number, on which customers find products, get a checkout link
- * and ask where their order is. Each store links its own WhatsAppX workspace: the API key
- * first (Snowie then shows this store's webhook URL), then the webhook's signing secret.
+ * and ask where their order is. Snowie makes the store's WhatsAppX workspace itself (the
+ * partner API): the owner only scans a QR code here, in WhatsApp's own "Linked devices" —
+ * nobody ever visits whatsappx.si.
  */
 export default function StoreWhatsApp() {
   const [state, setState] = useState<State | null>(null);
   const [failed, setFailed] = useState(false);
-  const [apiKey, setApiKey] = useState("");
-  const [secret, setSecret] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [copied, setCopied] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
+  const polling = useRef(false);
 
   useEffect(() => {
     get<State>(`${PATH}?check=1`)
@@ -63,33 +60,41 @@ export default function StoreWhatsApp() {
       .catch(() => setFailed(true));
   }, []);
 
+  // While linked but not yet scanned, keep the QR fresh (WhatsApp rotates it) and notice a scan.
+  useEffect(() => {
+    const waiting = state?.connected && state.status && !state.status.logged_in && !state.status.error;
+    if (!waiting) return;
+    const id = window.setInterval(() => {
+      if (polling.current) return;
+      polling.current = true;
+      post<State>(PATH, { check: true })
+        .then(({ status, data }) => status === 200 && setState(data))
+        .catch(() => undefined)
+        .finally(() => {
+          polling.current = false;
+        });
+    }, POLL_MS);
+    return () => window.clearInterval(id);
+    // Only these fields should restart the poll; the rest of ``status`` (the QR image) changes
+    // every tick on purpose and must not tear the interval down each time.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state?.connected, state?.status?.logged_in, state?.status?.error]);
+
   const send = async (body: object) => {
     setBusy(true);
     setError("");
     try {
-      const { status, data } = await post<State & { fields?: Record<string, string> }>(PATH, body);
+      const { status, data } = await post<State & { detail?: string }>(PATH, body);
       if (status === 200) {
         setState(data);
-        setApiKey("");
-        setSecret("");
         setConfirmRemove(false);
       } else {
-        setError(data.fields ? Object.values(data.fields).join(" ") : data.detail || "That didn't work. Try again.");
+        setError(data.detail || "That didn't work. Try again.");
       }
     } catch {
       setError("Could not reach Snowie.");
     } finally {
       setBusy(false);
-    }
-  };
-
-  const copy = async (text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 2000);
-    } catch {
-      setCopied(false); // the field is selectable: copy it by hand
     }
   };
 
@@ -104,14 +109,7 @@ export default function StoreWhatsApp() {
 
   const edit = state.can_edit && state.in_plan && !busy;
   const link = linkLine(state.status);
-  const connectKey = (e: FormEvent) => {
-    e.preventDefault();
-    void send({ api_key: apiKey.trim() });
-  };
-  const saveSecret = (e: FormEvent) => {
-    e.preventDefault();
-    void send({ webhook_secret: secret.trim() });
-  };
+  const qrImage = state.status?.qr_image;
 
   return (
     <section aria-label="Customers order on WhatsApp" className="rounded-2xl border border-slate-200 bg-white p-4 text-sm shadow-sm">
@@ -141,36 +139,15 @@ export default function StoreWhatsApp() {
       )}
 
       {state.in_plan && state.can_edit && !state.connected && (
-        <form onSubmit={connectKey} className="space-y-3">
-          <ol className="list-decimal space-y-1 pl-5 text-slate-700">
-            <li>
-              Create a workspace at{" "}
-              <a href="https://whatsappx.si" target="_blank" rel="noreferrer" className={btn.link}>
-                whatsappx.si
-              </a>{" "}
-              and link your store's WhatsApp number by scanning the QR code there.
-            </li>
-            <li>In WhatsAppX, open API keys, create a key with write access and paste it here.</li>
-          </ol>
+        <div className="space-y-3">
           <p className="rounded-lg bg-amber-50 px-3 py-2 text-amber-900 ring-1 ring-inset ring-amber-200">
             Use a number only for your store: everyone who messages it gets Snowie's shopping assistant.
           </p>
-          <label className="block text-xs font-medium text-slate-700">
-            WhatsAppX API key
-            <input
-              value={apiKey}
-              onChange={(e) => setApiKey(e.target.value)}
-              placeholder="pk_live_…"
-              autoComplete="off"
-              spellCheck={false}
-              className={input}
-            />
-          </label>
-          <button type="submit" disabled={!edit || !apiKey.trim()} className={btn.primary}>
-            {busy && <Loader2 aria-hidden className="h-4 w-4 animate-spin" />}
-            Connect
+          <button type="button" disabled={!edit} onClick={() => void send({ connect: true })} className={btn.primary}>
+            {busy ? <Loader2 aria-hidden className="h-4 w-4 animate-spin" /> : <QrCode aria-hidden className="h-4 w-4" />}
+            Connect WhatsApp
           </button>
-        </form>
+        </div>
       )}
 
       {state.connected && (
@@ -185,41 +162,22 @@ export default function StoreWhatsApp() {
             </p>
           )}
 
-          {!state.has_secret && state.can_edit && (
-            <form onSubmit={saveSecret} className="space-y-3 rounded-xl bg-slate-50 p-3 ring-1 ring-inset ring-slate-200">
-              <p className="font-medium text-slate-900">Last step: send your customers' messages to Snowie</p>
-              <ol className="list-decimal space-y-1 pl-5 text-slate-700">
-                <li>In WhatsAppX, open Webhooks and add a webhook with this URL:</li>
-              </ol>
-              <div className="flex items-center gap-2">
-                <input readOnly value={state.webhook_url} onFocus={(e) => e.target.select()} aria-label="Webhook URL" className={`${input} mt-0 font-mono text-xs`} />
-                <button type="button" onClick={() => void copy(state.webhook_url ?? "")} className={btn.secondary}>
-                  {copied ? <Check aria-hidden className="h-4 w-4" /> : <Copy aria-hidden className="h-4 w-4" />}
-                  {copied ? "Copied" : "Copy"}
-                </button>
-              </div>
-              <ol start={2} className="list-decimal space-y-1 pl-5 text-slate-700">
-                <li>WhatsAppX shows the webhook's signing secret once. Paste it here.</li>
-              </ol>
-              <label className="block text-xs font-medium text-slate-700">
-                Signing secret
-                <input
-                  value={secret}
-                  onChange={(e) => setSecret(e.target.value)}
-                  placeholder="whsec_…"
-                  autoComplete="off"
-                  spellCheck={false}
-                  className={input}
-                />
-              </label>
-              <button type="submit" disabled={!edit || !secret.trim()} className={btn.primary}>
-                {busy && <Loader2 aria-hidden className="h-4 w-4 animate-spin" />}
-                Save
-              </button>
-            </form>
+          {!state.status?.logged_in && !state.status?.error && (
+            <div className="space-y-2 rounded-xl bg-slate-50 p-3 text-center ring-1 ring-inset ring-slate-200">
+              <p className="font-medium text-slate-900">Scan this with the number you want customers to message</p>
+              <p className="text-slate-600">WhatsApp → Settings → Linked devices → Link a device</p>
+              {qrImage ? (
+                <img src={qrImage} alt="WhatsApp QR code" className="mx-auto h-48 w-48 rounded-lg ring-1 ring-slate-200" />
+              ) : (
+                <span className="flex items-center justify-center gap-2 py-8 text-slate-500">
+                  <Loader2 aria-hidden className="h-4 w-4 animate-spin" /> Getting a QR code…
+                </span>
+              )}
+              <p className="text-xs text-slate-500">This updates on its own once scanned.</p>
+            </div>
           )}
 
-          {state.has_secret && (
+          {state.status?.logged_in && (
             <p className="text-slate-700">
               {state.receiving
                 ? `Receiving customer messages${state.last_message_at ? `, last at ${new Date(state.last_message_at).toLocaleString()}` : ""}.`
@@ -227,7 +185,7 @@ export default function StoreWhatsApp() {
             </p>
           )}
 
-          {state.has_secret && state.can_edit && (
+          {state.status?.logged_in && state.can_edit && (
             <label className="flex items-center justify-between gap-4">
               <span className="font-medium text-slate-900">Answer customers</span>
               <input
@@ -265,15 +223,10 @@ export default function StoreWhatsApp() {
           )}
 
           {state.can_edit && state.status?.error && (
-            <form onSubmit={connectKey} className="space-y-2">
-              <label className="block text-xs font-medium text-slate-700">
-                New WhatsAppX API key
-                <input value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder="pk_live_…" autoComplete="off" className={input} />
-              </label>
-              <button type="submit" disabled={!edit || !apiKey.trim()} className={btn.primary}>
-                Save key
-              </button>
-            </form>
+            <button type="button" disabled={busy} onClick={() => void send({ connect: true })} className={btn.primary}>
+              {busy && <Loader2 aria-hidden className="h-4 w-4 animate-spin" />}
+              Reconnect
+            </button>
           )}
         </div>
       )}
